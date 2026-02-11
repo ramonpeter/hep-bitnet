@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from typing import Optional
 
 from .vblinear import VBLinear
 
@@ -22,6 +23,7 @@ class BitLinear(nn.Linear):
         out_features: int,
         bias: bool = True,
         b: int = 8,
+        fixed_point_frac_bits: Optional[int] = None,
     ):
         super().__init__(in_features, out_features, bias)
         self.eps = 1e-8
@@ -32,19 +34,35 @@ class BitLinear(nn.Linear):
         self.Q_b = 2 ** (b - 1) - 1.0
         self.beta = torch.tensor(0.0, device=self.device, dtype=self.dtype)
         self.gamma = torch.tensor(0.0, device=self.device, dtype=self.dtype)
-        
-        # --- fixed-point config for signed <8,1> ---
-        self.frac_bits = 7
-        self.scale = 2.0 ** -self.frac_bits   # 0.0078125
-        self.max_val = (2 ** self.frac_bits - 1) * self.scale  # ~0.9921875
-        # Optional: for conservative mode
-        # self.max_val = ((2 ** (self.frac_bits - 1)) - 1) * self.scale  # 0.4921875
-        
-        # # --- Buffers for quantized export ---
-        # self.register_buffer("weight_q", None)
-        # self.register_buffer("beta_q", None)
-        # self.register_buffer("bias_q", None)
 
+        # Check for fixed-point quantization 
+        if fixed_point_frac_bits is not None:
+            # Ensure the user provided an integer
+            if not isinstance(fixed_point_frac_bits, int):
+                raise TypeError(
+                    f"fixed_point_frac_bits must be an integer, got {type(fixed_point_frac_bits).__name__}"
+                )
+            # Ensure the value is within a meaningful hardware range
+            if not (1 <= fixed_point_frac_bits <= 16):
+                raise ValueError(
+                    f"fixed_point_frac_bits must be in [1, 16], got {fixed_point_frac_bits}"
+                )
+            # Store fractional bits for fixed-point quantization
+            self.frac_bits = fixed_point_frac_bits
+            self.scale = 2.0 ** -self.frac_bits
+            self.max_val = (2 ** self.frac_bits - 1) * self.scale
+            # # Optional: conservative quantization mode against overflow
+            # max_val = ((2 ** (self.frac_bits - 1)) - 1) * scale
+
+            # # Optional: Store buffers for fixed-point quantization values 
+            # self.register_buffer("weight_q", None) 
+            # self.register_buffer("beta_q", None) 
+            # self.register_buffer("bias_q", None)
+        else:
+            # No fixed-point quantization requested
+            self.frac_bits = None
+
+        
     def quantize_fixed(self, x: Tensor) -> Tensor:
         """Symmetric fixed-point quantization in range [-1, max_val]."""
         q = torch.round(x / self.scale) * self.scale
@@ -58,11 +76,12 @@ class BitLinear(nn.Linear):
             Tensor: Quantized weight tensor.
         """
         alpha = w.mean()
-        beta_raw = w.abs().mean().clamp_(min=self.eps)
-        self.beta = self.quantize_fixed(beta_raw)
+        self.beta = w.abs().mean().clamp_(min=self.eps)
+        if self.frac_bits is not None:
+            self.beta = self.quantize_fixed(self.beta)
         quantized_weight = torch.sign(w - alpha)
 
-        # # --- update buffers ---
+        # # Optional: Update quantized weight and beta buffers for fixed-point quantization
         # self.weight_q = quantized_weight.to(torch.int8)
         # self.beta_q = self.beta
 
@@ -105,9 +124,12 @@ class BitLinear(nn.Linear):
         # Quantize input
         x_quant = x + (self.quantize_activations(x) - x).detach()
         
-        # Quantize bias
-        self.bias_q = self.quantize_fixed(self.bias)
-        b_quant = self.bias + (self.bias_q - self.bias).detach() if self.bias is not None else None
+        # Quantize bias if fixed-point quantization is enabled and bias exists
+        if self.frac_bits is not None and self.bias is not None:
+            self.bias_q = self.quantize_fixed(self.bias)
+            b_quant = self.bias + (self.bias_q - self.bias).detach()
+        else:
+            b_quant = self.bias 
 
         # Perform linear transformation
         output = F.linear(x_quant, w_quant, b_quant)
@@ -134,8 +156,9 @@ class BitLinear158b(BitLinear):
         out_features: int,
         bias: bool = True,
         b: int = 8,
+        fixed_point_frac_bits: Optional[int] = None,
     ):
-        super().__init__(in_features, out_features, bias, b)
+        super().__init__(in_features, out_features, bias, b, fixed_point_frac_bits)
 
     def quantize_weights(self, w: Tensor):
         """
@@ -144,8 +167,9 @@ class BitLinear158b(BitLinear):
         Returns:
             Tensor: Quantized weight tensor.
         """
-        beta_raw = w.abs().mean().clamp_(min=self.eps)
-        self.beta = self.quantize_fixed(beta_raw)
+        self.beta = w.abs().mean().clamp_(min=self.eps)
+        if self.frac_bits is not None:
+            self.beta = self.quantize_fixed(self.beta)
         quantized_weight = (w / self.beta).round().clamp_(-1, 1)
 
         return quantized_weight * self.beta
