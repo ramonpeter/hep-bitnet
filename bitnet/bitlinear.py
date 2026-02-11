@@ -53,11 +53,6 @@ class BitLinear(nn.Linear):
             self.max_val = (2 ** self.frac_bits - 1) * self.scale
             # # Optional: conservative quantization mode against overflow
             # max_val = ((2 ** (self.frac_bits - 1)) - 1) * scale
-
-            # # Optional: Store buffers for fixed-point quantization values 
-            # self.register_buffer("weight_q", None) 
-            # self.register_buffer("beta_q", None) 
-            # self.register_buffer("bias_q", None)
         else:
             # No fixed-point quantization requested
             self.frac_bits = None
@@ -80,10 +75,6 @@ class BitLinear(nn.Linear):
         if self.frac_bits is not None:
             self.beta = self.quantize_fixed(self.beta)
         quantized_weight = torch.sign(w - alpha)
-
-        # # Optional: Update quantized weight and beta buffers for fixed-point quantization
-        # self.weight_q = quantized_weight.to(torch.int8)
-        # self.beta_q = self.beta
 
         return quantized_weight * self.beta
 
