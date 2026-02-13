@@ -15,6 +15,8 @@ class BitLinear(nn.Linear):
         out_features (int): Number of output features.
         bias (bool, optional): If set to False, the layer will not learn an additive bias. Default is True.
         b (int, optional): Number of bits for quantizatio. Defaults to 8.
+        frac_bits (int, optional): Fractional bits for Q1.n fixed-point quantization [1, 16]. Default to None, using floating-point scales.
+        quant_export (bool, optional): If True, state_dict exports int8 weights + scales instead of float weights. Defaults to False.
     """
 
     def __init__(
@@ -23,7 +25,8 @@ class BitLinear(nn.Linear):
         out_features: int,
         bias: bool = True,
         b: int = 8,
-        fixed_point_frac_bits: Optional[int] = None,
+        frac_bits: Optional[int] = None,
+        quant_export: bool = False,
     ):
         super().__init__(in_features, out_features, bias)
         self.eps = 1e-8
@@ -36,19 +39,19 @@ class BitLinear(nn.Linear):
         self.gamma = torch.tensor(0.0, device=self.device, dtype=self.dtype)
 
         # Check for fixed-point quantization 
-        if fixed_point_frac_bits is not None:
+        if frac_bits is not None:
             # Ensure the user provided an integer
-            if not isinstance(fixed_point_frac_bits, int):
+            if not isinstance(frac_bits, int):
                 raise TypeError(
-                    f"fixed_point_frac_bits must be an integer, got {type(fixed_point_frac_bits).__name__}"
+                    f"frac_bits must be an integer, got {type(frac_bits).__name__}"
                 )
             # Ensure the value is within a meaningful hardware range
-            if not (1 <= fixed_point_frac_bits <= 16):
+            if not (1 <= frac_bits <= 16):
                 raise ValueError(
-                    f"fixed_point_frac_bits must be in [1, 16], got {fixed_point_frac_bits}"
+                    f"frac_bits must be in [1, 16], got {frac_bits}"
                 )
             # Store fractional bits for fixed-point quantization
-            self.frac_bits = fixed_point_frac_bits
+            self.frac_bits = frac_bits
             self.scale = 2.0 ** -self.frac_bits
             self.max_val = (2 ** self.frac_bits - 1) * self.scale
             # # Optional: conservative quantization mode against overflow
@@ -57,6 +60,12 @@ class BitLinear(nn.Linear):
             # No fixed-point quantization requested
             self.frac_bits = None
 
+        # Flag to control whether to export quantized values in state_dict
+        self.quant_export = quant_export
+
+        # Placeholders for quantized parameters to be saved during export
+        self.int_weight = None
+        self.bias_q = None
         
     def quantize_fixed(self, x: Tensor) -> Tensor:
         """Symmetric fixed-point quantization in range [-1, max_val]."""
@@ -75,6 +84,9 @@ class BitLinear(nn.Linear):
         if self.frac_bits is not None:
             self.beta = self.quantize_fixed(self.beta)
         quantized_weight = torch.sign(w - alpha)
+
+        # Update quantized weight for export
+        self.int_weight = quantized_weight.to(torch.int8)
 
         return quantized_weight * self.beta
 
@@ -127,6 +139,85 @@ class BitLinear(nn.Linear):
 
         # Return dequantized output
         return output
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """
+        Overrides PyTorch's default parameter serialization when quant_export=True.
+
+        Args:
+            destination (dict): Shared state dict passed by PyTorch recursion
+            prefix (str): Module name prefix (e.g., "layer1.")
+            keep_vars (bool): If True, preserve autograd graph; if False, detach tensors before saving.
+
+        Saved format:
+            quant_export=True:  int_weight (int8), beta_scale (float), bias (float)
+            quant_export=False: weight (float), bias (float)
+
+        Compatible with: torch.save(model.state_dict(), path)
+        """
+
+        if self.quant_export and self.int_weight is not None:
+            # Store tensors respecting keep_vars (autograd preservation vs detached copies)
+            destination[prefix + "int_weight"] = self.int_weight if keep_vars else self.int_weight.detach()
+            destination[prefix + "beta_scale"] = self.beta if keep_vars else self.beta.detach().cpu()
+            if self.bias is not None:
+                # Use quantized bias if fixed-point quantization is enabled, otherwise use float bias
+                bias = self.bias_q if self.frac_bits else self.bias
+                destination[prefix + "bias"] = bias if keep_vars else bias.detach().cpu()
+        else:
+            # Default behavior: save float weight/bias
+            super()._save_to_state_dict(destination, prefix, keep_vars)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict,
+        missing_keys, unexpected_keys, error_msgs
+    ):
+        """
+        Custom deserialization for quantized state dictionary loading.
+        
+        Supported formats:
+            Quantized: int_weight (int8), beta_scale (float), bias (float)→ reconstructs float weight
+            Float fallback: weight (float), bias (float)
+        
+        Args:
+            state_dict (dict): Checkpoint state dict
+            prefix (str): Module name prefix
+            local_metadata (dict): Module metadata
+            strict (bool): Strict loading mode
+            missing_keys (list): List of missing keys
+            unexpected_keys (list): List of unexpected keys  
+            error_msgs (list): Error message list
+
+        Compatible with: model.load_state_dict(torch.load(path, map_location=device), strict=False)
+        """
+
+        # Quantized key names
+        key_wq   = prefix + "int_weight"
+        key_beta = prefix + "beta_scale"
+
+        # Standard float key names
+        key_w    = prefix + "weight"
+
+        # Look for quantized keys
+        if key_wq in state_dict and key_beta in state_dict:
+
+            # Reconstruct float weight = int8 * beta
+            W_float = state_dict[key_wq].float() * state_dict[key_beta]
+
+            # Copy into real module weight tensor
+            self.weight.data.copy_(W_float.to(self.weight.device))
+
+            # Remove loaded keys from missing_keys to prevent false missing key errors
+            if key_w in missing_keys:
+                missing_keys.remove(key_w)
+
+            return  
+
+        # If quantized keys are not found, fallback to default loading (float)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict,
+            missing_keys, unexpected_keys, error_msgs
+        )
     
 
 class BitLinear158b(BitLinear):
@@ -139,6 +230,8 @@ class BitLinear158b(BitLinear):
         out_features (int): Number of output features.
         bias (bool, optional): If set to False, the layer will not learn an additive bias. Default is True.
         b (int, optional): Number of bits for quantizatio. Defaults to 8.
+        frac_bits (int, optional): Fractional bits for Q1.n fixed-point quantization [1, 16]. Default to None, using floating-point scales.
+        quant_export (bool, optional): If True, state_dict exports int8 weights + scales instead of float weights. Defaults to False.
     """
 
     def __init__(
@@ -147,9 +240,10 @@ class BitLinear158b(BitLinear):
         out_features: int,
         bias: bool = True,
         b: int = 8,
-        fixed_point_frac_bits: Optional[int] = None,
+        frac_bits: Optional[int] = None,
+        quant_export: bool = False,
     ):
-        super().__init__(in_features, out_features, bias, b, fixed_point_frac_bits)
+        super().__init__(in_features, out_features, bias, b, frac_bits, quant_export)
 
     def quantize_weights(self, w: Tensor):
         """
@@ -162,6 +256,9 @@ class BitLinear158b(BitLinear):
         if self.frac_bits is not None:
             self.beta = self.quantize_fixed(self.beta)
         quantized_weight = (w / self.beta).round().clamp_(-1, 1)
+
+        # Update quantized weight for export
+        self.int_weight = quantized_weight.to(torch.int8)
 
         return quantized_weight * self.beta
 
